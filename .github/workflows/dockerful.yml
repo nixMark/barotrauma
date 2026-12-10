@@ -51,6 +51,7 @@ jobs:
           FORCE: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
+          command -v skopeo >/dev/null || { echo "::error::skopeo not found on runner"; exit 1; }
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/barotrauma-server"
           echo "image=${image}" >> "$GITHUB_OUTPUT"
 
