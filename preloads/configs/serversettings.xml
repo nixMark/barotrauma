@@ -2,7 +2,7 @@
 <!-- If we don't include 'Language="English"' -->
 <!-- The game server will determine it by config_player.xml -->
 <serversettings
-  name="Server"
+  ServerName="Server"
   IsPublic="False"
   password=""
   port="27015"

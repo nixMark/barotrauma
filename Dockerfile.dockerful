@@ -1,59 +1,116 @@
 ################################################################################
 # Dockerfile that contains Barotrauma Dedicated Server.
-# Stage 1: Download the server using SteamCMD.
-# Stage 2: Put the server in a separate running environment.
+# Stage 1 (stage1):  Download the server using SteamCMD and inspect it.
+# Stage 2 (runtime): Provide a .NET runtime only if the server needs a shared one.
+# Stage 3 (stage2):  Put the server in a separate running environment.
+#
+# Based on https://github.com/YanWenKun/barotrauma-server-docker
 ################################################################################
 
-FROM opensuse/leap:15.6 AS stage1
+ARG BASE_IMAGE=ubuntu:26.04
 
-LABEL maintainer="code@yanwk.fun"
+FROM ${BASE_IMAGE} AS stage1
 
-# Install SteamCMD.
-# When done, disable all Zypper repos.
-RUN zypper install --no-confirm --no-recommends --auto-agree-with-licenses \
-        steamcmd \
-    && zypper modifyrepo --disable --all
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Install SteamCMD (official Valve tarball; needs 32-bit libs) + Python for build-time inspection.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl lib32gcc-s1 lib32stdc++6 python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/steamcmd \
+    && curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
+        | tar -xz -C /opt/steamcmd \
+    && printf '#!/bin/sh\nexec /opt/steamcmd/steamcmd.sh "$@"\n' > /usr/local/bin/steamcmd \
+    && chmod 755 /usr/local/bin/steamcmd
 
 # Run SteamCMD for the first time, let it update & install some files. Docker will cache a layer.
 RUN steamcmd +'quit'
 
 ARG STEAMAPPID=1026340
 ARG DLPATH=/download
+# Expected Steam buildid. Only used to bust the layer cache when Steam publishes a new build;
+# whatever SteamCMD actually downloads is recorded in the image.
+ARG STEAM_BUILDID=latest
 
 # Download the game server and validate.
-RUN mkdir -p ${DLPATH} \
-    && steamcmd \
-        @ShutdownOnFailedCommand \
-        @NoPromptForPassword \
-        +force_install_dir ${DLPATH} \
-        +login anonymous \
-        +app_update $STEAMAPPID validate \
-        +'quit'
+# SteamCMD sometimes fails with "Missing configuration" on the first try, so retry.
+RUN set -eu \
+    && echo "Expected Steam buildid: ${STEAM_BUILDID}" \
+    && mkdir -p ${DLPATH} \
+    && for i in 1 2 3 4 5; do \
+        if steamcmd \
+            @ShutdownOnFailedCommand \
+            @NoPromptForPassword \
+            +force_install_dir ${DLPATH} \
+            +login anonymous \
+            +app_update $STEAMAPPID validate \
+            +'quit' ; then ok=1; break; fi; \
+        echo "SteamCMD attempt $i failed, retrying..."; sleep $((i * 5)); \
+    done \
+    && [ "${ok:-0}" = 1 ] || { echo "SteamCMD failed after 5 attempts" >&2; exit 1; }
 
 # Copy essential libs
 RUN set -eux \
     && mkdir -p ${DLPATH}/.steam/sdk32 \
     && mkdir -p ${DLPATH}/.steam/sdk64 \
-    && cp /usr/lib/steamcmd/linux32/steamclient.so ${DLPATH}/.steam/sdk32/steamclient.so \
-    && cp /usr/lib/steamcmd/linux64/steamclient.so ${DLPATH}/.steam/sdk64/steamclient.so
+    && cp /opt/steamcmd/linux32/steamclient.so ${DLPATH}/.steam/sdk32/steamclient.so \
+    && cp /opt/steamcmd/linux64/steamclient.so ${DLPATH}/.steam/sdk64/steamclient.so
+
+# Inspect the server: required .NET runtime, game version, Steam buildid,
+# and the list of console commands this server version accepts. Fails the build on surprises.
+COPY resources/build-inspect.py resources/clientpermissions-commands.txt /build/
+RUN python3 /build/build-inspect.py ${DLPATH} ${STEAMAPPID} /build/clientpermissions-commands.txt /meta
 
 ################################################################################
 
-FROM opensuse/leap:15.6 AS stage2
+FROM ${BASE_IMAGE} AS runtime
 
-LABEL maintainer="code@yanwk.fun"
+ARG DEBIAN_FRONTEND=noninteractive
 
-# Install runtimes.
-# When done, disable all Zypper repos.
-COPY resources/microsoft-prod.repo /etc/zypp/repos.d/microsoft-prod.repo
+# Barotrauma currently ships self-contained (runtime bundled with the server), in which case
+# nothing is installed here. If a future build is framework-dependent, install exactly the
+# Microsoft.NETCore.App major.minor it declares, and verify it.
+COPY --from=stage1 /meta/dotnet-runtime /meta/dotnet-runtime
+RUN set -eu \
+    && mkdir -p /opt/dotnet \
+    && req="$(cat /meta/dotnet-runtime)" \
+    && if [ "$req" = "self-contained" ]; then \
+        echo "Server is self-contained, no shared .NET runtime needed."; \
+    else \
+        ver="${req#Microsoft.NETCore.App }"; channel="$(echo "$ver" | cut -d. -f1,2)"; \
+        echo "Server requires Microsoft.NETCore.App ${ver}, installing channel ${channel}"; \
+        apt-get update && apt-get install -y --no-install-recommends ca-certificates curl; \
+        curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh; \
+        bash /tmp/dotnet-install.sh --runtime dotnet --channel "$channel" --install-dir /opt/dotnet --no-path; \
+        /opt/dotnet/dotnet --list-runtimes; \
+        /opt/dotnet/dotnet --list-runtimes | grep -q "^Microsoft.NETCore.App ${channel}\." \
+            || { echo "ERROR: Microsoft.NETCore.App ${channel}.x not installed" >&2; exit 1; }; \
+    fi
 
-RUN zypper --gpg-auto-import-keys \
-        install --no-confirm --no-recommends --auto-agree-with-licenses \
-            libSDL2-2_0-0 \
-            libicu \
-            dotnet-runtime-6.0 \
-    && zypper modifyrepo --disable --all \
-    && rm -rf /var/cache/zypp/*
+################################################################################
+
+FROM ${BASE_IMAGE} AS stage2
+
+LABEL org.opencontainers.image.title="Barotrauma Dedicated Server (dockerful)" \
+      org.opencontainers.image.description="Barotrauma dedicated server with persistent volume at /persistence" \
+      org.opencontainers.image.licenses="MIT"
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Runtime dependencies. The bundled .NET runtime uses invariant globalization (no ICU needed);
+# libssl is dlopen'ed by .NET for TLS. xmlstarlet: safe config editing in the entry script.
+# (No SDL: only the game client uses it, the dedicated server binaries don't reference it.)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libssl3t64 \
+        xmlstarlet \
+    && rm -rf /var/lib/apt/lists/*
+
+# Shared .NET runtime (empty directory when the server is self-contained).
+COPY --from=runtime /opt/dotnet /opt/dotnet
+ENV DOTNET_ROOT=/opt/dotnet
 
 ARG DLPATH=/download
 
@@ -66,10 +123,9 @@ ENV MOUNTPATH=/persistence
 # Create a low-privilege user to run the server.
 # It's a hack to use /workload as $HOME, so we don't need to copy <steamclient.so> again.
 RUN set -eux \
-    && sed -i 's/^CREATE_MAIL_SPOOL=yes/CREATE_MAIL_SPOOL=no/' /etc/default/useradd \
     && mkdir -p ${GAMEPATH} "${SAVEPATH}" ${SCRIPTPATH} ${MOUNTPATH}\
     && groupadd runner \
-    && useradd runner -g runner -d ${GAMEPATH} \
+    && useradd runner -g runner -d ${GAMEPATH} -s /bin/sh \
     && chown -R runner:runner ${GAMEPATH} "${SAVEPATH}" ${SCRIPTPATH} ${MOUNTPATH}
 
 USER runner:runner
@@ -90,14 +146,20 @@ COPY --chown=runner:runner preloads/multiplayer-saves/. "${SAVEPATH}/"
 COPY --chown=runner:runner preloads/mods/. "${GAMEPATH}/LocalMods/"
 
 COPY --chown=runner:runner resources/dockerful-entry.sh "${ENTRYSCRIPT}"
-COPY --chown=runner:runner resources/template_clientpermissions.xml ${SCRIPTPATH}/template_clientpermissions.xml
-RUN chmod 500 "${ENTRYSCRIPT}"
+# Generated at build time from the downloaded server (see resources/build-inspect.py).
+COPY --from=stage1 --chown=runner:runner \
+    /meta/build-info /meta/template_clientpermissions.xml /meta/invalid-commands.txt \
+    ${SCRIPTPATH}/
+RUN chmod 500 "${ENTRYSCRIPT}" \
+    && xmlstarlet val -q ${SCRIPTPATH}/template_clientpermissions.xml \
+    && cat ${SCRIPTPATH}/build-info
 
 # Default settings for first start
 ENV DEFAULT_SERVERNAME= \
     DEFAULT_PASSWORD= \
     DEFAULT_PUBLICITY= \
     DEFAULT_LANGUAGE= \
+    DEFAULT_MAXPLAYERS= \
     DEFAULT_OWNER_STEAMNAME= \
     DEFAULT_OWNER_STEAMID=
 
@@ -106,6 +168,7 @@ ENV FORCE_SERVERNAME= \
     FORCE_PASSWORD= \
     FORCE_PUBLICITY= \
     FORCE_LANGUAGE= \
+    FORCE_MAXPLAYERS= \
     FORCE_OWNER_STEAMNAME= \
     FORCE_OWNER_STEAMID=
 

@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.dockerful
-    image: "yanwk/barotrauma-server:dockerful"
+    image: "ghcr.io/nixmark/barotrauma-server:dockerful"
     ports:
       - "27015:27015/udp"
       - "27016:27016/udp"
@@ -16,12 +16,14 @@ services:
       - DEFAULT_PASSWORD=
       - DEFAULT_PUBLICITY=
       - DEFAULT_LANGUAGE=
+      - DEFAULT_MAXPLAYERS=
       - DEFAULT_OWNER_STEAMNAME=
       - DEFAULT_OWNER_STEAMID=
       - FORCE_SERVERNAME=
       - FORCE_PASSWORD=
       - FORCE_PUBLICITY=
       - FORCE_LANGUAGE=
+      - FORCE_MAXPLAYERS=
       - FORCE_OWNER_STEAMNAME=
       - FORCE_OWNER_STEAMID=
 volumes:
