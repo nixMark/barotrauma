@@ -8,32 +8,19 @@
 ################################################################################
 
 ARG BASE_IMAGE=ubuntu:26.04
+# Download stage only. Already-bootstrapped SteamCMD (Ubuntu-based): a fresh Valve tarball fails
+# its first self-update on GitHub-hosted runners ("http error 0" from client-download.steampowered.com).
+ARG STEAMCMD_IMAGE=steamcmd/steamcmd:latest
 
-FROM ${BASE_IMAGE} AS stage1
+FROM ${STEAMCMD_IMAGE} AS stage1
 
 ARG DEBIAN_FRONTEND=noninteractive
+ENV STEAMCMD_HOME=/root/.local/share/Steam/steamcmd
 
-# Install SteamCMD (official Valve tarball; needs 32-bit libs) + Python for build-time inspection.
+# Python for build-time inspection.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates curl lib32gcc-s1 lib32stdc++6 python3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /opt/steamcmd \
-    && curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
-        | tar -xz -C /opt/steamcmd \
-    && printf '#!/bin/sh\nexec /opt/steamcmd/steamcmd.sh "$@"\n' > /usr/local/bin/steamcmd \
-    && chmod 755 /usr/local/bin/steamcmd
-
-# Run SteamCMD for the first time, let it update & install some files. Docker will cache a layer.
-# The self-update sometimes fails with "Steamcmd needs to be online to update" (seen on
-# GitHub-hosted runners), so retry.
-RUN set -eu \
-    && for i in 1 2 3 4 5 6; do \
-        if steamcmd +'quit'; then ok=1; break; fi; \
-        echo "SteamCMD bootstrap attempt $i failed, retrying..."; sleep $((i * 10)); \
-    done \
-    && [ "${ok:-0}" = 1 ] || { echo "SteamCMD bootstrap failed after 6 attempts" >&2; \
-        tail -n 40 /root/Steam/logs/bootstrap_log.txt /root/Steam/logs/stderr.txt >&2 || true; exit 1; }
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
 
 ARG STEAMAPPID=1026340
 ARG DLPATH=/download
@@ -62,8 +49,8 @@ RUN set -eu \
 RUN set -eux \
     && mkdir -p ${DLPATH}/.steam/sdk32 \
     && mkdir -p ${DLPATH}/.steam/sdk64 \
-    && cp /opt/steamcmd/linux32/steamclient.so ${DLPATH}/.steam/sdk32/steamclient.so \
-    && cp /opt/steamcmd/linux64/steamclient.so ${DLPATH}/.steam/sdk64/steamclient.so
+    && cp ${STEAMCMD_HOME}/linux32/steamclient.so ${DLPATH}/.steam/sdk32/steamclient.so \
+    && cp ${STEAMCMD_HOME}/linux64/steamclient.so ${DLPATH}/.steam/sdk64/steamclient.so
 
 # Inspect the server: required .NET runtime, game version, Steam buildid,
 # and the list of console commands this server version accepts. Fails the build on surprises.
