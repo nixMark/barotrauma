@@ -25,7 +25,14 @@ RUN apt-get update \
     && chmod 755 /usr/local/bin/steamcmd
 
 # Run SteamCMD for the first time, let it update & install some files. Docker will cache a layer.
-RUN steamcmd +'quit'
+# The self-update sometimes fails with "Steamcmd needs to be online to update" (seen on
+# GitHub-hosted runners), so retry.
+RUN set -eu \
+    && for i in 1 2 3 4 5 6; do \
+        if steamcmd +'quit'; then ok=1; break; fi; \
+        echo "SteamCMD bootstrap attempt $i failed, retrying..."; sleep $((i * 10)); \
+    done \
+    && [ "${ok:-0}" = 1 ] || { echo "SteamCMD bootstrap failed after 6 attempts" >&2; exit 1; }
 
 ARG STEAMAPPID=1026340
 ARG DLPATH=/download
