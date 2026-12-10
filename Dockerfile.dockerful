@@ -32,7 +32,8 @@ RUN set -eu \
         if steamcmd +'quit'; then ok=1; break; fi; \
         echo "SteamCMD bootstrap attempt $i failed, retrying..."; sleep $((i * 10)); \
     done \
-    && [ "${ok:-0}" = 1 ] || { echo "SteamCMD bootstrap failed after 6 attempts" >&2; exit 1; }
+    && [ "${ok:-0}" = 1 ] || { echo "SteamCMD bootstrap failed after 6 attempts" >&2; \
+        tail -n 40 /root/Steam/logs/bootstrap_log.txt /root/Steam/logs/stderr.txt >&2 || true; exit 1; }
 
 ARG STEAMAPPID=1026340
 ARG DLPATH=/download

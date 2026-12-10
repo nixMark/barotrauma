@@ -91,6 +91,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: TEMP diagnose SteamCMD networking
+        continue-on-error: true
+        run: |
+          set +e
+          r() { timeout 300 "$@" > d.log 2>&1; echo "rc=$? :: $(grep -E 'Fatal|Success|online|Update complete|Loading Steam API' d.log | tail -3 | tr '\n' ' ')"; }
+          a="official/bridge $(r docker run --rm steamcmd/steamcmd:latest +quit)"
+          b="official/host $(r docker run --rm --network host steamcmd/steamcmd:latest +quit)"
+          c="mtu=$(cat /sys/class/net/eth0/mtu) docker0=$(cat /sys/class/net/docker0/mtu 2>/dev/null)"
+          d="ipv6=$(ip -6 route | head -2 | tr '\n' ' ')"
+          e="tarball/host $(r docker build --network host --no-cache --progress=plain --target stage1 -f Dockerfile.dockerful . )"
+          echo "::warning title=steamcmd diag::${a}%0A${b}%0A${c}%0A${d}%0A${e}"
+
       - name: Build image
         run: |
           set +e
