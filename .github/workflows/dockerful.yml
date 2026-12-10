@@ -93,11 +93,20 @@ jobs:
 
       - name: Build image
         run: |
+          set +e
           docker build \
+            --progress=plain \
             --file Dockerfile.dockerful \
             --build-arg STEAM_BUILDID="${{ needs.check.outputs.buildid }}" \
             --tag "${LOCAL}-unlabeled" \
-            .
+            . 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          if [[ "${rc}" != 0 ]]; then
+            # Surface the end of the log as an annotation (visible without opening the job log).
+            msg="$(tail -n 60 build.log | sed -e 's/%/%25/g' -e 's/\r//g' | sed -e ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error title=docker build failed (exit ${rc})::${msg}"
+          fi
+          exit "${rc}"
 
       - name: Read game version and Steam buildid from image
         id: info
