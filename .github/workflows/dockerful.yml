@@ -31,29 +31,35 @@ concurrency:
 env:
   STEAM_APPID: '1026340'
   BUILDID_LABEL: barotrauma.steam.buildid
+  # Docker Hub repository; override with the repository/environment variable DOCKERHUB_IMAGE.
+  DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'docker.io/iamnotunicorn/barotrauma-server' }}
 
 jobs:
   check:
     name: Check Steam buildid
     runs-on: ubuntu-latest
+    # Environment holding DOCKER_USER / DOCKER_SECRET (as secrets or variables).
+    environment: barotrauma
     outputs:
       build: ${{ steps.decide.outputs.build }}
       buildid: ${{ steps.decide.outputs.buildid }}
-      image: ${{ steps.decide.outputs.image }}
+      ghcr_image: ${{ steps.decide.outputs.ghcr_image }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Compare Steam buildid with published image
+      - name: Compare Steam buildid with published images
         id: decide
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_USER: ${{ secrets.DOCKER_USER || vars.DOCKER_USER }}
+          DOCKER_SECRET: ${{ secrets.DOCKER_SECRET || vars.DOCKER_SECRET }}
           EVENT: ${{ github.event_name }}
           FORCE: ${{ github.event.inputs.force }}
         run: |
           set -euo pipefail
           command -v skopeo >/dev/null || { echo "::error::skopeo not found on runner"; exit 1; }
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/barotrauma-server"
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/barotrauma-server"
+          echo "ghcr_image=${ghcr}" >> "$GITHUB_OUTPUT"
 
           if [[ "${EVENT}" == "schedule" ]]; then
             steam="$(.github/scripts/steam-buildid.sh "${STEAM_APPID}")"
@@ -61,17 +67,22 @@ jobs:
             steam="$(.github/scripts/steam-buildid.sh "${STEAM_APPID}" || echo latest)"
           fi
           echo "buildid=${steam}" >> "$GITHUB_OUTPUT"
+          echo "Steam public buildid: ${steam}"
 
-          published="$(skopeo inspect --no-tags \
-                         --creds "${GITHUB_ACTOR}:${GH_TOKEN}" \
-                         "docker://${image}:dockerful" 2>/dev/null \
-                       | jq -r --arg l "${BUILDID_LABEL}" '.Labels[$l] // empty' || true)"
-
-          echo "Steam public buildid:   ${steam}"
-          echo "Published image buildid: ${published:-<none>}"
+          label() { # label <image> <user> <password>
+            skopeo inspect --no-tags --creds "$2:$3" "docker://$1:dockerful" 2>/dev/null \
+              | jq -r --arg l "${BUILDID_LABEL}" '.Labels[$l] // empty' || true
+          }
+          up_to_date=true
+          for pair in "${ghcr}|${GITHUB_ACTOR}|${GH_TOKEN}" "${DOCKERHUB_IMAGE}|${DOCKER_USER}|${DOCKER_SECRET}"; do
+            IFS='|' read -r img user pass <<<"${pair}"
+            published="$(label "${img}" "${user}" "${pass}")"
+            echo "Published ${img}:dockerful buildid: ${published:-<none>}"
+            [[ "${published}" == "${steam}" ]] || up_to_date=false
+          done
 
           if [[ "${EVENT}" == "schedule" || ( "${EVENT}" == "workflow_dispatch" && "${FORCE}" != "true" ) ]]; then
-            if [[ "${steam}" == "${published}" ]]; then
+            if [[ "${up_to_date}" == true ]]; then
               echo "build=false" >> "$GITHUB_OUTPUT"
               echo "### Up to date: buildid ${steam}" >> "$GITHUB_STEP_SUMMARY"
               exit 0
@@ -84,12 +95,25 @@ jobs:
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
+    environment: barotrauma
     timeout-minutes: 60
     env:
-      IMAGE: ${{ needs.check.outputs.image }}
+      GHCR_IMAGE: ${{ needs.check.outputs.ghcr_image }}
       LOCAL: barotrauma-server:ci
     steps:
       - uses: actions/checkout@v5
+
+      - name: Check Docker Hub credentials
+        if: github.event_name != 'pull_request'
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USER || vars.DOCKER_USER }}
+          DOCKER_SECRET: ${{ secrets.DOCKER_SECRET || vars.DOCKER_SECRET }}
+        # Fail before the long build if the push would fail anyway.
+        run: |
+          [[ -n "${DOCKER_USER}" && -n "${DOCKER_SECRET}" ]] \
+            || { echo "::error::DOCKER_USER / DOCKER_SECRET missing in environment 'barotrauma'"; exit 1; }
+          echo "${DOCKER_SECRET}" | docker login docker.io -u "${DOCKER_USER}" --password-stdin
+          docker logout docker.io
 
       - name: Build image
         run: |
@@ -102,8 +126,9 @@ jobs:
             . 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
           if [[ "${rc}" != 0 ]]; then
-            # Surface the end of the log as an annotation (visible without opening the job log).
-            msg="$(tail -n 60 build.log | sed -e 's/%/%25/g' -e 's/\r//g' | sed -e ':a;N;$!ba;s/\n/%0A/g')"
+            # Surface the errors and the end of the log as an annotation (job logs need sign-in).
+            msg="$( { echo '--- error lines:'; grep -aiE 'error|fail|timeout|state is|0x[0-9a-f]{3}' build.log | grep -v '^#[0-9]* \[' | tail -n 30; echo '--- tail:'; tail -n 25 build.log; } \
+                    | sed -e 's/%/%25/g' -e 's/\r//g' | sed -e ':a;N;$!ba;s/\n/%0A/g')"
             echo "::error title=docker build failed (exit ${rc})::${msg}"
           fi
           exit "${rc}"
@@ -140,18 +165,23 @@ jobs:
       - name: Smoke test
         run: .github/scripts/smoke-test.sh "${LOCAL}"
 
-      - name: Push to GHCR
+      - name: Push to Docker Hub and GHCR
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_USER: ${{ secrets.DOCKER_USER || vars.DOCKER_USER }}
+          DOCKER_SECRET: ${{ secrets.DOCKER_SECRET || vars.DOCKER_SECRET }}
         run: |
           set -euo pipefail
+          echo "${DOCKER_SECRET}" | docker login docker.io -u "${DOCKER_USER}" --password-stdin
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          for tag in dockerful \
-                     "${{ steps.info.outputs.version }}" \
-                     "build-${{ steps.info.outputs.buildid }}" \
-                     "sha-${{ steps.info.outputs.short_sha }}"; do
-            docker tag "${LOCAL}" "${IMAGE}:${tag}"
-            docker push "${IMAGE}:${tag}"
-            echo "- \`${IMAGE}:${tag}\`" >> "$GITHUB_STEP_SUMMARY"
+          for image in "${DOCKERHUB_IMAGE}" "${GHCR_IMAGE}"; do
+            for tag in dockerful \
+                       "${{ steps.info.outputs.version }}" \
+                       "build-${{ steps.info.outputs.buildid }}" \
+                       "sha-${{ steps.info.outputs.short_sha }}"; do
+              docker tag "${LOCAL}" "${image}:${tag}"
+              docker push "${image}:${tag}"
+              echo "- \`${image}:${tag}\`" >> "$GITHUB_STEP_SUMMARY"
+            done
           done
