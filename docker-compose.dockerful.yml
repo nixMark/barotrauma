@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.dockerful
-    image: "ghcr.io/nixmark/barotrauma-server:dockerful"
+    image: "iamnotunicorn/barotrauma-server:dockerful"
     ports:
       - "27015:27015/udp"
       - "27016:27016/udp"

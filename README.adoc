@@ -7,15 +7,15 @@ image::docs/submarine-whale.svg["Good Luck"]
 This repo is inspired by https://github.com/CM2Walki/steamcmd[CM2Walki]
 and https://github.com/gnoeley/barotrauma-dedicated-server-docker[gnoeley], with different approaches.
 
-## This fork: `dockerful` on GHCR
+## This fork: `dockerful` on Docker Hub
 
 Fork of https://github.com/YanWenKun/barotrauma-server-docker[YanWenKun/barotrauma-server-docker].
-Only the `dockerful` flavor is maintained here (`slim`/`preload` and the Docker Hub workflows were removed;
+Only the `dockerful` flavor is maintained here (`slim`/`preload` and all CI workflows were removed;
 the upstream guide below still describes them). Base image: Ubuntu 26.04.
 
 ### Image and tags
 
-Image: `ghcr.io/<owner>/barotrauma-server` (owner = GitHub user of this repo, lowercase).
+Image: `iamnotunicorn/barotrauma-server` on Docker Hub.
 
 [cols="1,3"]
 |===
@@ -24,34 +24,48 @@ Image: `ghcr.io/<owner>/barotrauma-server` (owner = GitHub user of this repo, lo
 | `dockerful` | Latest build. Moves with every build.
 | `<game-version>` (e.g. `1.15.38.1`) | Latest build of that game version.
 | `build-<steam-buildid>` (e.g. `build-27259412`) | Latest build of that Steam build of the server. Use this to pin/roll back.
-| `sha-<git-sha7>` | Built from that commit of this repo. Never overwritten.
+| `sha-<git-sha7>` | Built from that commit of this repo.
 |===
 
 Labels: `org.opencontainers.image.version` (game version), `barotrauma.steam.buildid`,
 `barotrauma.steam.appid`, `org.opencontainers.image.revision` (git sha), `org.opencontainers.image.source`.
 The container also prints the game version and Steam buildid at start.
 
-Builds (`.github/workflows/dockerful.yml`):
+### Building: `build.sh`
 
-* *hourly*: compares the public-branch buildid of Steam app 1026340 (api.steamcmd.net, SteamCMD as fallback)
-  with the `barotrauma.steam.buildid` label of `:dockerful` on GHCR, and builds only if they differ;
-* on every push to `main`, and on manual run (*Run workflow*; untick _force_ to build only if Steam changed);
-* pull requests are built and tested, never pushed.
+Log in once (`docker login`), then run:
+
+----
+./build.sh             # build + test + push, only if something is new
+./build.sh --dry-run   # only report (exit 0: build needed, 3: up to date)
+./build.sh --no-push   # build + test, don't push
+./build.sh --force     # build even if nothing is new
+----
+
+It compares the published `iamnotunicorn/barotrauma-server:dockerful` with:
+
+* the public-branch buildid of Steam app 1026340 (api.steamcmd.net, SteamCMD as fallback)
+  vs. label `barotrauma.steam.buildid`;
+* the image sources in git (`Dockerfile.dockerful`, `resources/`, `preloads/`) at `HEAD`
+  vs. the commit in label `org.opencontainers.image.revision`.
+
+If either differs, or no image is published, it builds, runs `scripts/smoke-test.sh`, tags and pushes.
+It refuses to push with uncommitted changes in the image sources.
+For another repository: `IMAGE=user/name ./build.sh`.
+
+To check for new Steam builds regularly, run it from cron, e.g. hourly:
+`17 * * * * cd <repo-dir> && ./build.sh >> build.log 2>&1`
 
 Nothing is pushed unless the smoke test passes: the server must log `Server started` within 60s on an empty
 volume, the generated XML must be valid and hold the values from the env vars (including a password with
 `/ & " \ < >`), and the log must have no `not a valid console command`.
 
-NOTE: GHCR packages start private. Make the package public, or give your host registry credentials.
-GitHub disables scheduled workflows in repos with no activity for 60 days; re-enable under _Actions_.
-
 ### Rollback
 
-Find the previous build's tag on the package page (or `skopeo list-tags docker://ghcr.io/<owner>/barotrauma-server`),
-then point your deployment at it instead of `:dockerful`, e.g. `ghcr.io/<owner>/barotrauma-server:build-27259412`.
-The volume is reused as is. Clients must run the same game version as the server, so a rollback only helps
-until Steam updates the clients. `build-<id>` is re-pushed when the repo changes without a new Steam build;
-pin `sha-<git-sha7>` to freeze exactly one image.
+Find the previous build's tag on Docker Hub, then point your deployment at it instead of `:dockerful`,
+e.g. `iamnotunicorn/barotrauma-server:build-27259412`. The volume is reused as is. Clients must run the same
+game version as the server, so a rollback only helps until Steam updates the clients. `build-<id>` is re-pushed
+when the image sources change without a new Steam build; pin `sha-<git-sha7>` to freeze one image.
 
 ### Environment variables
 
